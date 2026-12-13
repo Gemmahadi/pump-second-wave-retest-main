@@ -37,6 +37,10 @@ round trips plus open positions are still short of 22, the bot takes
 small **quota trades** (0.02–0.05 SOL) on active mints (≥10 trades,
 ≥2 SOL real reserves, price up over the last 75 slots) with tighter
 exits (+6% / −5% / 300-slot max hold) until 22 round trips are secured.
+The activity bar relaxes progressively if the shortfall persists
+(≥6 trades / ≥1 SOL after 30,000 slots; ≥4 trades / ≥0.5 SOL and a
+0.011 SOL floor after 42,000), and a rejected sell is retried on the
+next batch rather than stranding the position.
 Position and order caps are never exceeded.
 
 ## Determinism

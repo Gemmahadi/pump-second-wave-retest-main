@@ -190,6 +190,14 @@ class Bot:
                 pos = self.positions.get(mint)
                 if pos is not None:
                     pos.sell_pending = False
+            elif side == "sell" and status == "rejected":
+                # Retry next batch; a rejected half-sale is not a half-sale.
+                pos = self.positions.get(mint)
+                if pos is not None:
+                    pos.sell_pending = False
+                    if pos.last_sell_was_half:
+                        pos.half_sold = False
+                        pos.last_sell_was_half = False
             elif side == "buy" and status == "rejected":
                 # The attempt is spent (one per mint) but no position exists.
                 self.positions.pop(mint, None)
@@ -224,6 +232,10 @@ class Bot:
                   if s >= now - BUYER_WINDOW and u != t.creator]
         if len({u for (u, _amt) in recent}) < MIN_BUYERS:
             return False
+        wave = [(u, amt) for (s, u, amt) in t.buyers
+                if s >= max(now - BUYER_WINDOW, trough_slot) and u != t.creator]
+        if sum(amt for (_u, amt) in wave) > 0:
+            recent = wave
         volume = {}
         total = 0
         for user, amount in recent:
@@ -233,13 +245,21 @@ class Bot:
             return False
         return True
 
-    def quota_candidate(self, state, mint, t, now, current_price):
+    def quota_candidate(self, state, mint, t, now, current_price, elapsed=0):
         curve = state.curves.get(mint)
         if curve is None or curve.complete:
             return False
-        if curve.trades < QUOTA_MIN_TRADES:
+        # Progressive relaxation: the later the shortfall persists, the
+        # thinner the activity bar, so the guardrail is met before the
+        # window ends instead of expiring unfilled.
+        min_trades, min_reserve = QUOTA_MIN_TRADES, QUOTA_MIN_RESERVE
+        if elapsed > 42_000:
+            min_trades, min_reserve = 4, SOL // 2
+        elif elapsed > 30_000:
+            min_trades, min_reserve = 6, SOL
+        if curve.trades < min_trades:
             return False
-        if curve.real_quote_reserves < QUOTA_MIN_RESERVE:
+        if curve.real_quote_reserves < min_reserve:
             return False
         past = [p for (s, p) in t.history if s <= now - QUOTA_RISE_WINDOW]
         if not past:
@@ -343,10 +363,13 @@ class Bot:
                 kind = "strategy"
                 if amount < MIN_STAKE:
                     continue
-            elif quota_active and self.quota_candidate(state, mint, t, now, price):
+            elif quota_active and self.quota_candidate(state, mint, t, now, price, elapsed):
                 amount = min(QUOTA_MAX_STAKE, cap, free - tx)
                 kind = "quota"
-                if amount < QUOTA_MIN_STAKE:
+                # Very late, a 0.011 SOL round trip still clears the
+                # 0.01 SOL guardrail minimum; prefer it over no trip.
+                floor = SOL // 100 + SOL // 1000 if elapsed > 42_000 else QUOTA_MIN_STAKE
+                if amount < floor:
                     continue
             else:
                 continue
@@ -366,6 +389,14 @@ class Bot:
             self.first_slot = now
         self.observe_fills(batch)
         touched = self.observe(batch)
+        for mint in touched:
+            t = self.tracks[mint]
+            if len(t.history) > 64:
+                t.history = [(s, p) for (s, p) in t.history
+                             if s >= now - HISTORY_KEEP_SLOTS]
+            if len(t.buyers) > 64:
+                t.buyers = [(s, u, a) for (s, u, a) in t.buyers
+                            if s >= now - BUYER_WINDOW - 10]
         # Drop position memory for mints fully closed and no longer held,
         # unless a buy is still in flight (pending) for them.
         pending_buys = {p.order["mint"] for p in state.pending.values()
